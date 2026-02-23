@@ -1,0 +1,5 @@
+.env
+.venv
+.vscode
+a*.md
+__pycache__
