@@ -152,46 +152,39 @@ session = AgentSession(
 )
 ```
 
-### B. Silence Handling – Remind User After 20 Seconds
+### B. Silence Handling – Remind User Every 20 Seconds
 
-The agent monitors user activity and sends a friendly reminder after prolonged silence:
+The agent monitors user activity and sends friendly reminders during prolonged silence to maintain engagement:
 
 #### Implementation
-- **Timeout**: 20 seconds (\`user_away_timeout=20.0\`)
-- **Mechanism**: \`AgentSession\` tracks user state and emits \`user_state_changed\` events
+- **Interval**: 20 seconds
+- **Mechanism**: A background `silence_countdown` task monitors the user's silence duration relative to the agent's last activity.
 - **Behavior**:
-  1. When no speech is detected for 20 seconds, user state changes to \`"away"\`
-  2. The \`user_state_changed\` event handler detects this state change
-  3. Agent generates a brief, friendly reminder (e.g., "Are you still there?")
-  4. Reminder is only sent **once per silence period** to avoid spam
-  5. When user resumes speaking, the flag resets for the next silence period
+  1. Once the agent is in a "listening" state (finished its own response), it starts monitoring silence.
+  2. Every 20 seconds of continuous silence (20s, 40s, 60s, etc.), the agent triggers an "Are you there?" prompt.
+  3. The silence timer **only** runs while the agent is idle and listening; it resets if the agent starts thinking or speaking.
+  4. When the user resumes speaking, the loop resets completely and the timer starts fresh from the next silence period.
 
 **Technical Implementation:**
 ```python
-session = AgentSession(
-    user_away_timeout=20.0,  # 20 seconds before "away" state
-    # ...
-)
-
-@session.on("user_state_changed")
-def on_user_state_changed(state: str):
-    if state == "away" and not reminder_sent["value"]:
-        reminder_sent["value"] = True
-        session.generate_reply(
-            instructions="Ask if the user is still there in a brief, friendly way."
-        )
-    elif state != "away":
-        reminder_sent["value"] = False
+# silence.py
+async def silence_countdown(silence_tracker: dict, session=None):
+    while True:
+        elapsed = int(time.time() - silence_tracker["last_speech_time"])
+        # Trigger "Are you there?" every 20 seconds of silence
+        if elapsed > 0 and elapsed % 20 == 0 and elapsed != last_triggered_interval:
+            last_triggered_interval = elapsed
+            session.generate_reply(instructions="Ask if the user is still there...")
 ```
 
 ### State Management
 
 The agent transitions between three primary states:
-- **listening**: Waiting for user input (VAD is monitoring)
-- **thinking**: Processing user input (STT → LLM)
-- **speaking**: Delivering response (TTS → audio output)
+- **listening**: Waiting for user input (VAD and silence timer are active)
+- **thinking**: Processing user input (Silence timer is paused/reset)
+- **speaking**: Delivering response (Silence timer is paused/reset)
 
-These states are managed automatically by \`AgentSession\` and ensure proper turn-taking behavior.
+These states are managed automatically by `AgentSession` with custom hooks to ensure the silence reminder doesn't interrupt the agent's own responses.
 
 ## Getting Started
 
@@ -199,13 +192,12 @@ These states are managed automatically by \`AgentSession\` and ensure proper tur
 
 - Python 3.10+
 - LiveKit Cloud Account and API Keys
-- OpenAI, Deepgram, and Cartesia API Keys
+- OpenAI, Deepgram, and Cartesia API Keys (Optional if using LiveKit Inference)
 
 ### Installation
 
-1. Create a `.env` file with your credentials. Note: if you use **LiveKit Inference** (recommended) you only need the LiveKit credentials — provider API keys are optional. Provider keys are required only when you configure provider plugins to call Deepgram, Cartesia, OpenAI, etc. directly.
+1. Create a `.env` file with your credentials:
     ```env
-    # Required for LiveKit Inference
     LIVEKIT_URL=<your-url>
     LIVEKIT_API_KEY=<your-key>
     LIVEKIT_API_SECRET=<your-secret>
@@ -213,47 +205,29 @@ These states are managed automatically by \`AgentSession\` and ensure proper tur
 
 2. Install dependencies:
     ```bash
-    # Using uv
     uv sync
     ```
 
 ## Provider API Keys
 
-- LiveKit Inference: LiveKit Cloud can proxy model requests to supported providers (Deepgram, Cartesia, OpenAI, etc.). When you use model string descriptors like `deepgram/nova-3:multi` or `cartesia/sonic-3:...` in `AgentSession`, LiveKit handles provider access and you do not need separate provider API keys.
-- Provider plugins: If you instead instantiate provider plugin classes (for example `deepgram.STT(...)` or `cartesia.TTS(...)`) your agent will call provider APIs directly and you must supply the corresponding provider API keys in your environment.
-
-Example (LiveKit Inference — no provider keys required):
-```python
-session = AgentSession(
-     stt="deepgram/nova-3:multi",
-     llm="openai/gpt-4.1-mini",
-     tts="cartesia/sonic-3:9626c31c-...",
-)
-```
-
-Example (provider plugin — provider key required):
-```python
-from livekit.plugins import deepgram
-session = AgentSession(
-     stt=deepgram.STT(api_key=os.getenv("DEEPGRAM_API_KEY")),
-)
-```
+- LiveKit Inference: LiveKit Cloud can proxy model requests to supported providers (Deepgram, Cartesia, OpenAI, etc.). No separate provider API keys are needed if using descriptors like `deepgram/nova-3:multi`.
+- Provider plugins: If you instantiate provider plugin classes directly, you must supply the corresponding provider API keys in your environment.
 
 ### Running the Agent
 
 1. Download model files:
    ```bash
-        uv run agent.py download-files
+   uv run agent.py download-files
    ```
 
 2. Start the agent in development mode:
     ```bash
-        uv run agent.py console
+    uv run agent.py console
     ```
 
-3. For connecting to the [LiveKit Agents Playground](https://agents-playground.livekit.io/) use command:
+3. Connect to the [LiveKit Agents Playground](https://agents-playground.livekit.io/):
     ```bash
-        uv run agent.py dev
+    uv run agent.py dev
     ```
 
 ## SDK and External Services
@@ -265,33 +239,28 @@ session = AgentSession(
 - **livekit-plugins-turn-detector** (Multilingual turn detection)
 
 ### External Services
-This agent uses **LiveKit Inference** which provides unified access to:
+This agent uses **LiveKit Inference**:
 - **Deepgram Nova-3**: Speech-to-Text (STT)
 - **OpenAI GPT-4o mini**: Large Language Model (LLM)
 - **Cartesia Sonic-3**: Text-to-Speech (TTS)
 
-All model inference is handled through LiveKit Cloud. No direct API keys to individual providers are required.
-
 ## Known Limitations
 
-1. **Network Latency**: Response time depends on internet connection quality and LiveKit Cloud proximity
-2. **Silence Detection Accuracy**: The 20-second timeout is approximate and may vary by ±1-2 seconds depending on VAD sensitivity
-3. **Reminder Frequency**: Only one reminder is sent per silence period; if user doesn't respond after the reminder, no additional prompts are sent until they speak again
-4. **Language Support**: While the STT and turn detection support multiple languages, the LLM responses are optimized for English
-5. **Simultaneous Users**: The agent links to one participant at a time (first to join). Multi-user scenarios require additional configuration
-6. **Model Availability**: This implementation depends on LiveKit Inference availability and the specific models configured
+1. **Network Latency**: Response time depends on internet quality.
+2. **Silence Detection Accuracy**: The 20-second loop depends on the background task's precision (±1 second).
+3. **Language Support**: STT and turn detection are multilingual, but LLM is optimized for English.
+4. **Environment**: Best used with `uv` and Python 3.12.
 
 ## Assignment Requirements Coverage
 
 ### ✅ Basic Implementation
-- **STT → Response → TTS**: Fully implemented with Deepgram Nova-3, OpenAI GPT-4o mini, and Cartesia Sonic-3
+- **STT → Response → TTS**: Fully implemented with Deepgram, OpenAI, and Cartesia via LiveKit Inference.
 
 ### ✅ Advanced Behavior - A. No Overlap
-- **VAD**: Silero VAD continuously monitors user speech
-- **Turn Detection**: MultilingualModel manages turn-taking
-- **Interrupts**: Agent immediately stops speaking when user interrupts
+- **VAD**: Silero VAD monitors user speech.
+- **Turn Detection**: MultilingualModel manages natural transitions.
+- **Interrupts**: Agent stops immediately when user speaks.
 
 ### ✅ Advanced Behavior - B. Silence Handling  
-- **20-second timeout**: Implemented via `user_away_timeout=20.0`
-- **Reminder**: Brief, friendly message sent once per silence period
-- **No continuous audio**: Reminder sent only once, no loops
+- **20-second repeated loop**: Agent asks "Are you there?" every 20 seconds during continuous silence.
+- **Finished-Speaking Guard**: Reminders only trigger after the agent has completed its own response.
