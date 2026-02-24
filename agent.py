@@ -6,6 +6,7 @@ from livekit import agents, rtc
 from livekit.agents import AgentServer, AgentSession, Agent, room_io, UserStateChangedEvent, AgentStateChangedEvent
 from livekit.plugins import noise_cancellation, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
+from silence import silence_countdown
 
 load_dotenv(".env")
 
@@ -27,8 +28,6 @@ server.setup_fnc = prewarm
 
 @server.rtc_session(agent_name="my-agent")
 async def my_agent(ctx: agents.JobContext):
-    # Track if we've already sent a reminder for this silence period
-    reminder_sent = {"value": False}
     # Track silence duration for countdown
     silence_tracker = {"last_speech_time": time.time(), "is_silent": False, "agent_listening": False}
     
@@ -55,18 +54,8 @@ async def my_agent(ctx: agents.JobContext):
             silence_tracker["is_silent"] = True
         elif ev.new_state == "away":
             print("💤 User is not present (e.g. disconnected or silent for 20+ seconds)")
-            # Send reminder only once per silence period
-            if not reminder_sent["value"]:
-                reminder_sent["value"] = True
-                session.generate_reply(
-                    instructions="Ask if the user is still there in a brief, friendly way."
-                )
         else:
             print(f"👤 User state changed to: {ev.new_state}")
-        
-        # Reset reminder flag when user becomes active again
-        if ev.new_state != "away":
-            reminder_sent["value"] = False
     
     @session.on("agent_state_changed")
     def on_agent_state_changed(ev: AgentStateChangedEvent):
@@ -80,41 +69,22 @@ async def my_agent(ctx: agents.JobContext):
         elif ev.new_state == "listening":
             print("👂 Agent is listening for user input")
             silence_tracker["agent_listening"] = True
+            # Reset silence timer to now when we START listening
+            silence_tracker["last_speech_time"] = time.time()
         elif ev.new_state == "thinking":
             print("🤔 Agent is processing user input and generating a response")
             silence_tracker["agent_listening"] = False
+            # Reset to current time while agent is busy
+            silence_tracker["last_speech_time"] = time.time()
         elif ev.new_state == "speaking":
             print("🗣️  Agent started speaking")
             silence_tracker["agent_listening"] = False
+            # Reset to current time while agent is busy
+            silence_tracker["last_speech_time"] = time.time()
         else:
             print(f"🤖 Agent state changed to: {ev.new_state}")
             silence_tracker["agent_listening"] = False
     
-    async def silence_countdown():
-        """Background task to show silence countdown - only when agent is listening"""
-        last_printed_interval = 0
-        try:
-            while True:
-                await asyncio.sleep(1)  # Check every second
-                
-                # Only count silence when user is silent AND agent is listening
-                if silence_tracker["is_silent"] and silence_tracker["agent_listening"]:
-                    elapsed = int(time.time() - silence_tracker["last_speech_time"])
-                    
-                    # Print every 5 seconds
-                    if elapsed > 0 and elapsed % 5 == 0 and elapsed != last_printed_interval:
-                        last_printed_interval = elapsed
-                        if elapsed < 20:
-                            print(f"⏱️  Silence: {elapsed}s / 20s (Agent listening)")
-                        elif elapsed == 20:
-                            print(f"⏱️  Silence: {elapsed}s - User marked as away")
-                        else:
-                            print(f"⏱️  Silence: {elapsed}s - User still away")
-                else:
-                    last_printed_interval = 0
-        except asyncio.CancelledError:
-            pass
-
     await session.start(
         room=ctx.room,
         agent=Assistant(),
@@ -128,8 +98,8 @@ async def my_agent(ctx: agents.JobContext):
         ),
     )
     
-    # Start the countdown task in the background
-    countdown_task = asyncio.create_task(silence_countdown())
+    # Start the countdown task in the background (pass the tracker and session)
+    countdown_task = asyncio.create_task(silence_countdown(silence_tracker, session))
 
     await session.generate_reply(
         instructions="Greet the user and offer your assistance.", allow_interruptions=True
